@@ -49,8 +49,8 @@ jobs:
           }
 
           let presets: [Preset] = [
-              Preset(name: "Groq", url: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile"),
-              Preset(name: "Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash"),
+              Preset(name: "Groq", url: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b"),
+              Preset(name: "Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.8-flash"),
               Preset(name: "OmniRoute", url: "http://localhost:20128/v1", model: "auto"),
           ]
 
@@ -164,6 +164,8 @@ jobs:
               }
 
               static func errorText(_ data: Data, _ code: Int) -> String {
+                  if let a = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]], let first = a.first,
+                     let e = first["error"] as? [String: Any], let m = e["message"] as? String { return "\(code): \(m)" }
                   if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                       if let e = j["error"] as? [String: Any], let m = e["message"] as? String { return "\(code): \(m)" }
                       if let e = j["error"] as? String { return "\(code): \(e)" }
