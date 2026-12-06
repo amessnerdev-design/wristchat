@@ -1,0 +1,686 @@
+name: Build WristChat IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write app source and project
+        run: |
+          mkdir -p Shared Phone Watch Plists
+          cat > Shared/Core.swift <<'WAEOF'
+          import Foundation
+          import SwiftUI
+          import WatchConnectivity
+          #if os(watchOS)
+          import WatchKit
+          #else
+          import UIKit
+          #endif
+
+          struct ChatMessage: Codable, Identifiable, Equatable {
+              var id = UUID()
+              var role: String
+              var content: String
+              var date = Date()
+          }
+
+          struct Conversation: Codable, Identifiable {
+              var id = UUID()
+              var title = "New chat"
+              var messages: [ChatMessage] = []
+              var updated = Date()
+          }
+
+          struct Preset: Identifiable {
+              let id = UUID()
+              let name: String
+              let url: String
+              let model: String
+          }
+
+          let presets: [Preset] = [
+              Preset(name: "Groq", url: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile"),
+              Preset(name: "Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash"),
+              Preset(name: "OmniRoute", url: "http://localhost:20128/v1", model: "auto"),
+          ]
+
+          // MARK: - Settings (synced phone <-> watch)
+
+          final class SettingsStore: NSObject, ObservableObject, WCSessionDelegate {
+              static let shared = SettingsStore()
+              private var applying = false
+
+              @Published var baseURL: String { didSet { changed() } }
+              @Published var apiKey: String { didSet { changed() } }
+              @Published var model: String { didSet { changed() } }
+              @Published var systemPrompt: String { didSet { changed() } }
+              @Published var haptics: Bool { didSet { changed() } }
+              @Published var contextLimit: Int { didSet { changed() } }
+
+              override init() {
+                  let d = UserDefaults.standard
+                  baseURL = d.string(forKey: "baseURL") ?? presets[0].url
+                  apiKey = d.string(forKey: "apiKey") ?? ""
+                  model = d.string(forKey: "model") ?? presets[0].model
+                  systemPrompt = d.string(forKey: "systemPrompt") ?? "You are a helpful assistant on a small watch screen. Keep answers short and plain."
+                  haptics = d.object(forKey: "haptics") as? Bool ?? true
+                  contextLimit = d.object(forKey: "contextLimit") as? Int ?? 20
+                  super.init()
+                  if WCSession.isSupported() {
+                      WCSession.default.delegate = self
+                      WCSession.default.activate()
+                  }
+              }
+
+              private var dict: [String: Any] {
+                  ["baseURL": baseURL, "apiKey": apiKey, "model": model, "systemPrompt": systemPrompt,
+                   "haptics": haptics, "contextLimit": contextLimit, "stamp": Date().timeIntervalSince1970]
+              }
+
+              private func changed() {
+                  let d = UserDefaults.standard
+                  d.set(baseURL, forKey: "baseURL"); d.set(apiKey, forKey: "apiKey"); d.set(model, forKey: "model")
+                  d.set(systemPrompt, forKey: "systemPrompt"); d.set(haptics, forKey: "haptics"); d.set(contextLimit, forKey: "contextLimit")
+                  if applying { return }
+                  push()
+              }
+
+              private func push() {
+                  guard WCSession.isSupported() else { return }
+                  let s = WCSession.default
+                  guard s.activationState == .activated else { return }
+                  try? s.updateApplicationContext(dict)
+              }
+
+              private func apply(_ c: [String: Any]) {
+                  DispatchQueue.main.async {
+                      self.applying = true
+                      if let v = c["baseURL"] as? String, v != self.baseURL { self.baseURL = v }
+                      if let v = c["apiKey"] as? String, v != self.apiKey { self.apiKey = v }
+                      if let v = c["model"] as? String, v != self.model { self.model = v }
+                      if let v = c["systemPrompt"] as? String, v != self.systemPrompt { self.systemPrompt = v }
+                      if let v = c["haptics"] as? Bool, v != self.haptics { self.haptics = v }
+                      if let v = c["contextLimit"] as? Int, v != self.contextLimit { self.contextLimit = v }
+                      self.applying = false
+                  }
+              }
+
+              func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+                  if activationState == .activated {
+                      let c = session.receivedApplicationContext
+                      if !c.isEmpty { apply(c) }
+                  }
+              }
+              func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+                  apply(applicationContext)
+              }
+              #if os(iOS)
+              func sessionDidBecomeInactive(_ session: WCSession) {}
+              func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+              #endif
+
+              func buzz(_ ok: Bool) {
+                  guard haptics else { return }
+                  #if os(watchOS)
+                  WKInterfaceDevice.current().play(ok ? .success : .failure)
+                  #else
+                  UINotificationFeedbackGenerator().notificationOccurred(ok ? .success : .error)
+                  #endif
+              }
+          }
+
+          // MARK: - API
+
+          struct APIError: LocalizedError {
+              let message: String
+              var errorDescription: String? { message }
+          }
+
+          enum ChatAPI {
+              static func endpoint(_ base: String, _ path: String) throws -> URL {
+                  var b = base.trimmingCharacters(in: .whitespacesAndNewlines)
+                  while b.hasSuffix("/") { b.removeLast() }
+                  guard !b.isEmpty, let u = URL(string: b + path) else { throw APIError(message: "Bad base URL. Check Settings.") }
+                  return u
+              }
+
+              static func request(_ url: URL, key: String) -> URLRequest {
+                  var r = URLRequest(url: url)
+                  r.timeoutInterval = 90
+                  r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                  let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if !k.isEmpty { r.setValue("Bearer " + k, forHTTPHeaderField: "Authorization") }
+                  return r
+              }
+
+              static func errorText(_ data: Data, _ code: Int) -> String {
+                  if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                      if let e = j["error"] as? [String: Any], let m = e["message"] as? String { return "\(code): \(m)" }
+                      if let e = j["error"] as? String { return "\(code): \(e)" }
+                      if let m = j["message"] as? String { return "\(code): \(m)" }
+                  }
+                  if code == 401 || code == 403 { return "\(code): key rejected. Check the API key in Settings." }
+                  if code == 429 { return "429: rate limit hit. Wait a bit and retry." }
+                  return "HTTP \(code)"
+              }
+
+              static func send(settings s: SettingsStore, messages: [ChatMessage]) async throws -> String {
+                  let url = try endpoint(s.baseURL, "/chat/completions")
+                  var msgs: [[String: String]] = []
+                  let sys = s.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if !sys.isEmpty { msgs.append(["role": "system", "content": sys]) }
+                  let tail = s.contextLimit > 0 ? Array(messages.suffix(s.contextLimit)) : messages
+                  for m in tail { msgs.append(["role": m.role, "content": m.content]) }
+                  var r = request(url, key: s.apiKey)
+                  r.httpMethod = "POST"
+                  r.httpBody = try JSONSerialization.data(withJSONObject: ["model": s.model, "messages": msgs])
+                  let (data, resp) = try await URLSession.shared.data(for: r)
+                  let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                  guard (200..<300).contains(code) else { throw APIError(message: errorText(data, code)) }
+                  guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                        let ch = (j["choices"] as? [[String: Any]])?.first,
+                        let m = ch["message"] as? [String: Any] else { throw APIError(message: "Unexpected reply from server.") }
+                  if let t = m["content"] as? String, !t.isEmpty { return t.trimmingCharacters(in: .whitespacesAndNewlines) }
+                  throw APIError(message: "Empty reply from model.")
+              }
+
+              static func models(base: String, key: String) async throws -> [String] {
+                  let url = try endpoint(base, "/models")
+                  let (data, resp) = try await URLSession.shared.data(for: request(url, key: key))
+                  let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                  guard (200..<300).contains(code) else { throw APIError(message: errorText(data, code)) }
+                  guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw APIError(message: "Unexpected reply.") }
+                  var ids: [String] = []
+                  if let arr = j["data"] as? [[String: Any]] { ids = arr.compactMap { $0["id"] as? String } }
+                  else if let arr = j["models"] as? [[String: Any]] { ids = arr.compactMap { ($0["id"] as? String) ?? ($0["name"] as? String) } }
+                  ids = ids.map { $0.hasPrefix("models/") ? String($0.dropFirst(7)) : $0 }
+                  if ids.isEmpty { throw APIError(message: "No models returned.") }
+                  return ids.sorted()
+              }
+          }
+
+          // MARK: - Chat store
+
+          @MainActor
+          final class ChatStore: ObservableObject {
+              @Published var conversations: [Conversation] = []
+              @Published var sending: Set<UUID> = []
+              @Published var errors: [UUID: String] = [:]
+
+              private let fileURL: URL = {
+                  let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                  return d.appendingPathComponent("chats.json")
+              }()
+
+              init() {
+                  if let d = try? Data(contentsOf: fileURL), let c = try? JSONDecoder().decode([Conversation].self, from: d) {
+                      conversations = c.sorted { $0.updated > $1.updated }
+                  }
+              }
+
+              private func save() {
+                  if let d = try? JSONEncoder().encode(conversations) { try? d.write(to: fileURL, options: .atomic) }
+              }
+
+              func newChat() -> UUID {
+                  if let e = conversations.first(where: { $0.messages.isEmpty }) { return e.id }
+                  let c = Conversation()
+                  conversations.insert(c, at: 0)
+                  save()
+                  return c.id
+              }
+
+              func delete(_ id: UUID) {
+                  conversations.removeAll { $0.id == id }
+                  save()
+              }
+
+              func delete(at offsets: IndexSet) {
+                  conversations.remove(atOffsets: offsets)
+                  save()
+              }
+
+              func clearAll() { conversations = []; save() }
+
+              func conv(_ id: UUID) -> Conversation? { conversations.first { $0.id == id } }
+
+              private func idx(_ id: UUID) -> Int? { conversations.firstIndex { $0.id == id } }
+
+              func send(_ text: String, in id: UUID) {
+                  let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard !t.isEmpty, let i = idx(id), !sending.contains(id) else { return }
+                  conversations[i].messages.append(ChatMessage(role: "user", content: t))
+                  if conversations[i].messages.count == 1 { conversations[i].title = String(t.prefix(40)) }
+                  conversations[i].updated = Date()
+                  errors[id] = nil
+                  save()
+                  run(id)
+              }
+
+              func retry(_ id: UUID) {
+                  guard let c = conv(id), c.messages.last?.role == "user" else { return }
+                  errors[id] = nil
+                  run(id)
+              }
+
+              private func run(_ id: UUID) {
+                  guard let c = conv(id) else { return }
+                  sending.insert(id)
+                  let s = SettingsStore.shared
+                  let msgs = c.messages
+                  Task {
+                      do {
+                          let reply = try await ChatAPI.send(settings: s, messages: msgs)
+                          if let j = idx(id) {
+                              conversations[j].messages.append(ChatMessage(role: "assistant", content: reply))
+                              conversations[j].updated = Date()
+                              save()
+                          }
+                          s.buzz(true)
+                      } catch {
+                          errors[id] = (error as? APIError)?.message ?? error.localizedDescription
+                          s.buzz(false)
+                      }
+                      sending.remove(id)
+                  }
+              }
+          }
+
+          // MARK: - Shared views
+
+          struct Bubble: View {
+              let m: ChatMessage
+              var body: some View {
+                  let mine = m.role == "user"
+                  HStack {
+                      if mine { Spacer(minLength: 16) }
+                      Text(render(m.content))
+                          .font(.system(size: fontSize))
+                          .padding(.horizontal, 10).padding(.vertical, 7)
+                          .background(mine ? Color.blue : Color.gray.opacity(0.28))
+                          .foregroundColor(mine ? .white : .primary)
+                          .cornerRadius(14)
+                      if !mine { Spacer(minLength: 16) }
+                  }
+              }
+              var fontSize: CGFloat {
+                  #if os(watchOS)
+                  return 15
+                  #else
+                  return 16
+                  #endif
+              }
+              func render(_ s: String) -> AttributedString {
+                  let o = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                  return (try? AttributedString(markdown: s, options: o)) ?? AttributedString(s)
+              }
+          }
+
+          struct ChatView: View {
+              @ObservedObject var store: ChatStore
+              let id: UUID
+              @State private var draft = ""
+
+              var body: some View {
+                  let conv = store.conv(id)
+                  let msgs = conv?.messages ?? []
+                  ScrollViewReader { proxy in
+                      ScrollView {
+                          VStack(spacing: 6) {
+                              if msgs.isEmpty {
+                                  Text("Say something to start.").font(.footnote).foregroundColor(.secondary).padding(.top, 20)
+                              }
+                              ForEach(msgs) { m in Bubble(m: m).id(m.id) }
+                              if store.sending.contains(id) {
+                                  HStack { ProgressView(); Text("Thinking").font(.footnote).foregroundColor(.secondary); Spacer() }
+                                      .padding(.horizontal, 6).id("busy")
+                              }
+                              if let e = store.errors[id] {
+                                  VStack(alignment: .leading, spacing: 4) {
+                                      Text(e).font(.footnote).foregroundColor(.red)
+                                      Button("Retry") { store.retry(id) }
+                                  }.id("err")
+                              }
+                              #if os(watchOS)
+                              inputBar.id("input")
+                              #endif
+                          }
+                          .padding(.horizontal, 4)
+                      }
+                      .onChange(of: msgs.count) { _ in scroll(proxy, msgs) }
+                      .onChange(of: store.sending.count) { _ in scroll(proxy, msgs) }
+                      .onChange(of: store.errors[id]) { _ in scroll(proxy, msgs) }
+                      .onAppear { scroll(proxy, msgs) }
+                      #if os(iOS)
+                      .safeAreaInset(edge: .bottom) { inputBar.padding(8).background(.bar) }
+                      #endif
+                  }
+                  .navigationTitle(conv?.title ?? "Chat")
+              }
+
+              func scroll(_ p: ScrollViewProxy, _ msgs: [ChatMessage]) {
+                  withAnimation {
+                      #if os(watchOS)
+                      p.scrollTo("input", anchor: .bottom)
+                      #else
+                      if store.errors[id] != nil { p.scrollTo("err", anchor: .bottom) }
+                      else if store.sending.contains(id) { p.scrollTo("busy", anchor: .bottom) }
+                      else if let l = msgs.last { p.scrollTo(l.id, anchor: .bottom) }
+                      #endif
+                  }
+              }
+
+              var inputBar: some View {
+                  HStack(spacing: 6) {
+                      TextField("Message", text: $draft)
+                          .submitLabel(.send)
+                          .onSubmit { go() }
+                      #if os(iOS)
+                      Button(action: go) { Image(systemName: "arrow.up.circle.fill").font(.title2) }
+                          .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || store.sending.contains(id))
+                      #endif
+                  }
+              }
+
+              func go() {
+                  let t = draft
+                  draft = ""
+                  store.send(t, in: id)
+              }
+          }
+
+          struct ModelPicker: View {
+              @ObservedObject var s: SettingsStore
+              @State private var models: [String] = []
+              @State private var loading = false
+              @State private var err = ""
+              var body: some View {
+                  List {
+                      if loading { ProgressView() }
+                      if !err.isEmpty { Text(err).foregroundColor(.red).font(.footnote) }
+                      ForEach(models, id: \.self) { m in
+                          Button { s.model = m } label: {
+                              HStack { Text(m).font(.footnote); Spacer(); if m == s.model { Image(systemName: "checkmark") } }
+                          }
+                      }
+                  }
+                  .navigationTitle("Models")
+                  .task {
+                      loading = true
+                      do { models = try await ChatAPI.models(base: s.baseURL, key: s.apiKey) }
+                      catch { err = (error as? APIError)?.message ?? error.localizedDescription }
+                      loading = false
+                  }
+              }
+          }
+
+          struct SettingsForm: View {
+              @ObservedObject var s = SettingsStore.shared
+              var body: some View {
+                  Form {
+                      Section("Provider") {
+                          ForEach(presets) { p in
+                              Button(p.name) { s.baseURL = p.url; s.model = p.model }
+                          }
+                          TextField("Base URL", text: $s.baseURL)
+                              .autocorrectionDisabled()
+                              #if os(iOS)
+                              .textInputAutocapitalization(.never).keyboardType(.URL)
+                              #endif
+                          #if os(iOS)
+                          SecureField("API key", text: $s.apiKey)
+                          #else
+                          TextField("API key", text: $s.apiKey)
+                          #endif
+                          TextField("Model", text: $s.model).autocorrectionDisabled()
+                          NavigationLink("Browse models") { ModelPicker(s: s) }
+                      }
+                      Section("Chat") {
+                          TextField("System prompt", text: $s.systemPrompt)
+                          Stepper("Context: \(s.contextLimit) msgs", value: $s.contextLimit, in: 2...60, step: 2)
+                          Toggle("Haptics", isOn: $s.haptics)
+                      }
+                      Section {
+                          Text("Changes sync between phone and watch. Groq and Gemini give free API keys. OmniRoute needs a URL the device can reach, not localhost.")
+                              .font(.footnote).foregroundColor(.secondary)
+                      }
+                  }
+                  .navigationTitle("Settings")
+              }
+          }
+          WAEOF
+          cat > Phone/PhoneApp.swift <<'WAEOF'
+          import SwiftUI
+
+          @main
+          struct WristChatApp: App {
+              @StateObject private var store = ChatStore()
+              init() { _ = SettingsStore.shared }
+              var body: some Scene {
+                  WindowGroup {
+                      TabView {
+                          PhoneChats(store: store)
+                              .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
+                          NavigationStack { SettingsForm() }
+                              .tabItem { Label("Settings", systemImage: "gearshape") }
+                      }
+                  }
+              }
+          }
+
+          struct PhoneChats: View {
+              @ObservedObject var store: ChatStore
+              @State private var path: [UUID] = []
+              var body: some View {
+                  NavigationStack(path: $path) {
+                      List {
+                          ForEach(store.conversations) { c in
+                              NavigationLink(value: c.id) {
+                                  VStack(alignment: .leading) {
+                                      Text(c.title).lineLimit(1)
+                                      Text(c.messages.last?.content ?? "Empty").font(.footnote).foregroundColor(.secondary).lineLimit(1)
+                                  }
+                              }
+                          }
+                          .onDelete { store.delete(at: $0) }
+                      }
+                      .navigationTitle("WristChat")
+                      .navigationDestination(for: UUID.self) { ChatView(store: store, id: $0) }
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              Button { path.append(store.newChat()) } label: { Image(systemName: "square.and.pencil") }
+                          }
+                      }
+                      .overlay {
+                          if store.conversations.isEmpty {
+                              Text("No chats yet.\nTap the pencil to start.").multilineTextAlignment(.center).foregroundColor(.secondary)
+                          }
+                      }
+                  }
+              }
+          }
+          WAEOF
+          cat > Watch/WatchApp.swift <<'WAEOF'
+          import SwiftUI
+
+          @main
+          struct WristChatWatchApp: App {
+              @StateObject private var store = ChatStore()
+              init() { _ = SettingsStore.shared }
+              var body: some Scene {
+                  WindowGroup { WatchHome(store: store) }
+              }
+          }
+
+          struct WatchHome: View {
+              @ObservedObject var store: ChatStore
+              @State private var path: [UUID] = []
+              var body: some View {
+                  NavigationStack(path: $path) {
+                      List {
+                          Button { path.append(store.newChat()) } label: { Label("New chat", systemImage: "square.and.pencil") }
+                          ForEach(store.conversations) { c in
+                              NavigationLink(value: c.id) { Text(c.title).lineLimit(2) }
+                          }
+                          .onDelete { store.delete(at: $0) }
+                          NavigationLink { SettingsForm() } label: { Label("Settings", systemImage: "gearshape") }
+                      }
+                      .navigationTitle("WristChat")
+                      .navigationDestination(for: UUID.self) { ChatView(store: store, id: $0) }
+                  }
+              }
+          }
+          WAEOF
+          cat > project.yml <<'WAEOF'
+          name: WristChat
+          options:
+            bundleIdPrefix: com.amessnerdev
+            deploymentTarget:
+              iOS: "16.0"
+              watchOS: "9.0"
+          targets:
+            WristChat:
+              type: application
+              platform: iOS
+              sources:
+                - Shared
+                - Phone
+              dependencies:
+                - target: WristChatWatch
+              info:
+                path: Plists/Phone.plist
+                properties:
+                  CFBundleDisplayName: WristChat
+                  CFBundleShortVersionString: "$(MARKETING_VERSION)"
+                  CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+                  UILaunchScreen: {}
+                  UIApplicationSceneManifest:
+                    UIApplicationSupportsMultipleScenes: false
+                  UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+                  NSAppTransportSecurity: {NSAllowsArbitraryLoads: true}
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.amessnerdev.wristchat
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+            WristChatWatch:
+              type: application
+              platform: watchOS
+              sources:
+                - Shared
+                - Watch
+              info:
+                path: Plists/Watch.plist
+                properties:
+                  CFBundleDisplayName: WristChat
+                  CFBundleShortVersionString: "$(MARKETING_VERSION)"
+                  CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+                  WKApplication: true
+                  WKCompanionAppBundleIdentifier: com.amessnerdev.wristchat
+                  WKRunsIndependentlyOfCompanionApp: true
+                  NSAppTransportSecurity: {NSAllowsArbitraryLoads: true}
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.amessnerdev.wristchat.watchkitapp
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  SWIFT_VERSION: "5.0"
+          WAEOF
+          cat > make_icon.py <<'WAEOF'
+          import zlib, struct, os
+          N = 1024
+          BG = (0x14, 0x14, 0x18)
+          AC = (0x2F, 0x8C, 0xFF)
+
+          # Waveform bars: heights across the icon
+          bars = 7
+          gap = 28
+          bar_w = 84
+          total_w = bars * bar_w + (bars - 1) * gap
+          x0 = (N - total_w) // 2
+          heights = [300, 470, 640, 780, 640, 470, 300]
+
+          rows = []
+          for y in range(N):
+              row = bytearray()
+              for x in range(N):
+                  on = False
+                  for i, h in enumerate(heights):
+                      bx = x0 + i * (bar_w + gap)
+                      ytop = (N - h) // 2
+                      if bx <= x < bx + bar_w and ytop <= y < ytop + h:
+                          on = True
+                          break
+                  row += bytes(AC if on else BG)
+              rows.append(b"\x00" + bytes(row))
+          raw = b"".join(rows)
+
+          def chunk(t, d):
+              c = struct.pack(">I", len(d)) + t + d
+              return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", N, N, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+          d = "Phone/Assets.xcassets/AppIcon.appiconset"
+          os.makedirs(d, exist_ok=True)
+          open(d + "/icon.png", "wb").write(png)
+          open(d + "/Contents.json", "w").write('{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}')
+          open("Phone/Assets.xcassets/Contents.json", "w").write('{"info":{"author":"xcode","version":1}}')
+
+          wd = "Watch/Assets.xcassets/AppIcon.appiconset"
+          os.makedirs(wd, exist_ok=True)
+          open(wd + "/icon.png", "wb").write(png)
+          open(wd + "/Contents.json", "w").write('{"images":[{"filename":"icon.png","idiom":"universal","platform":"watchos","size":"1024x1024"}],"info":{"author":"xcode","version":1}}')
+          open("Watch/Assets.xcassets/Contents.json", "w").write('{"info":{"author":"xcode","version":1}}')
+          WAEOF
+
+      - name: Make icons
+        run: python3 make_icon.py
+
+      - name: Generate Xcode project
+        run: |
+          set -o pipefail
+          brew install xcodegen
+          xcodegen generate 2>&1 | tee xcodegen.log
+
+      - name: Build unsigned app with embedded watch app
+        run: |
+          set -o pipefail
+          xcodebuild -project WristChat.xcodeproj -scheme WristChat -configuration Release             -destination 'generic/platform=iOS' -derivedDataPath build             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""             build 2>&1 | tee build.log | tail -30
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/WristChat.app Payload/
+          ls Payload/WristChat.app/Watch
+          zip -qry WristChat.ipa Payload
+          ls -la WristChat.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WristChat-ipa
+          path: WristChat.ipa
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" WristChat.ipa             --title "WristChat build ${{ github.run_number }}"             --notes "Unsigned iOS app with embedded watch app. Sign and install with WatchBridge or Sideloadly."
+
+      - name: Show errors
+        if: failure()
+        run: |
+          cat xcodegen.log build.log 2>/dev/null | grep -E "error|Error" | sort -u | head -9 | while IFS= read -r l; do echo "::error::${l:0:400}"; done
